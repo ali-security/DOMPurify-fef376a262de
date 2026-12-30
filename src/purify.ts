@@ -26,6 +26,9 @@ import {
   stringIndexOf,
   stringTrim,
   regExpTest,
+  setAdd,
+  setCreate,
+  setHas,
   isRegex,
   typeErrorCreate,
   lookupAccessor,
@@ -169,10 +172,18 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
   const getParentNode = lookupGetter(ElementPrototype, 'parentNode');
   const getShadowRoot = lookupGetter(ElementPrototype, 'shadowRoot');
   const getAttributes = lookupGetter(ElementPrototype, 'attributes');
+  const removeAttribute = lookupGetter(ElementPrototype, 'removeAttribute');
   const getNodeType =
     Node && Node.prototype ? lookupGetter(Node.prototype, 'nodeType') : null;
   const getNodeName =
     Node && Node.prototype ? lookupGetter(Node.prototype, 'nodeName') : null;
+
+  /* Clobber-safe nodeType read through the cached Node.prototype getter,
+     with a direct-property fallback for environments that lack
+     Node.prototype. */
+  const _readNodeType = function (node: Node): number {
+    return getNodeType ? getNodeType(node) : node.nodeType;
+  };
 
   /* Element namespace through the cached Element.prototype getter, so a live
      node's own-property override (Object.defineProperty) cannot steer
@@ -457,6 +468,11 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
   /* If a `Node` is passed to sanitize(), then performs sanitization in-place instead
    * of importing it into a new Document and returning a sanitized copy */
   let IN_PLACE = false;
+
+  /* IN_PLACE only, set for the duration of one call's walks: every node
+     _sanitizeElements has processed. Lets _sanitizeUnvisitedNodes find nodes
+     a hook or reaction moved behind the walker. Null outside IN_PLACE. */
+  let IN_PLACE_VISITED: Set<unknown> | null = null;
 
   /* Allow usage of profiles like html, svg and mathMl */
   let USE_PROFILES: UseProfilesConfig | false = {};
@@ -1506,19 +1522,420 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
   };
 
   /**
+   * _stripDisallowedAttributes
+   *
+   * Removes every attribute whose name is not allow-listed from a single
+   * element. The attribute list is read, and each attribute removed, through
+   * the cached Element.prototype accessors, so a clobbering child on a <form>
+   * cannot redirect either step. No user hooks run here and nothing is
+   * recorded in DOMPurify.removed: this is only used on subtrees that have
+   * already left the tree being sanitized.
+   *
+   * @param element element to strip
+   */
+  const _stripDisallowedAttributes = function (element: Element): void {
+    const attributes = getAttributes(element);
+    if (!attributes) {
+      return;
+    }
+
+    for (let i = attributes.length - 1; i >= 0; --i) {
+      const attribute = attributes[i];
+      const name = attribute && attribute.name;
+      if (typeof name !== 'string' || ALLOWED_ATTR[transformCaseFunc(name)]) {
+        continue;
+      }
+
+      try {
+        removeAttribute(element, name);
+      } catch (_) {
+        /* Ignore - the node is already out of the tree being sanitized */
+      }
+    }
+  };
+
+  /**
+   * _neutralizeSubtree
+   *
+   * Strips the non-allow-listed attributes (every on* handler among them)
+   * from a node and all of its descendants. Used on the IN_PLACE path for a
+   * subtree that a hook detached mid-walk: the node iterator never visits the
+   * descendants of a detached node, yet a descendant that began loading while
+   * the caller built the live tree (e.g. an <img onerror>) can still fire its
+   * queued handler in page scope after sanitize() returns. Walks through the
+   * cached childNodes getter and never throws.
+   *
+   * @param root the detached node whose subtree is neutralized
+   */
+  const _neutralizeSubtree = function (root: Node): void {
+    const stack: Node[] = [root];
+
+    while (stack.length > 0) {
+      const node = arrayPop(stack);
+
+      try {
+        if (_readNodeType(node) === NODE_TYPE.element) {
+          _stripDisallowedAttributes(node as Element);
+        }
+
+        const childNodes = getChildNodes(node);
+        if (childNodes) {
+          for (let i = childNodes.length - 1; i >= 0; --i) {
+            arrayPush(stack, childNodes[i]);
+          }
+        }
+      } catch (_) {
+        /* Keep going - one odd node must not stop the rest of the walk */
+      }
+    }
+  };
+
+  /**
+   * _neutralizeRoot
+   *
+   * Fail-closed teardown of an in-place root after the sanitize walk aborts.
+   * An internal throw mid-walk - e.g. a page-registered custom element's
+   * reaction detaches a node so `_forceRemove`'s deliberate parentless guard
+   * throws, a hook throws, or the tree will not stop changing behind the
+   * walker (see _sanitizeUnvisitedNodes) - would otherwise leave the caller's
+   * *live* tree half-sanitized, with everything after the abort point still
+   * carrying its handlers. There is no safe way to resume the walk (the tree
+   * mutated under us), so we strip the root bare: remove every child and
+   * every attribute, then let the caller's catch see the original error.
+   * Clobber-safe (cached `remove`/`childNodes`/`attributes` getters; the root
+   * was already clobber-pre-flighted at the IN_PLACE entry).
+   *
+   * @param root the in-place root to empty
+   */
+  const _neutralizeRoot = function (root: Node): void {
+    /* Strip every disallowed attribute (on* handlers included) off the whole
+       subtree BEFORE detaching anything. Detaching first would hand back
+       handler-bearing originals (e.g. an already-loading `<img onerror>`)
+       whose queued resource event still fires in page scope after we throw. */
+    _neutralizeSubtree(root);
+
+    const childNodes = getChildNodes(root);
+    if (childNodes) {
+      const snapshot: Node[] = [];
+      arrayForEach(childNodes, (child: Node) => {
+        arrayPush(snapshot, child);
+      });
+      arrayForEach(snapshot, (child: Node) => {
+        try {
+          remove(child);
+        } catch (_) {
+          /* Best-effort teardown */
+        }
+      });
+    }
+
+    /* Only elements have attributes; the Element-prototype getter would
+       throw "Illegal invocation" on any other node type. */
+    const attributes =
+      _readNodeType(root) === NODE_TYPE.element ? getAttributes(root) : null;
+    if (attributes) {
+      for (let i = attributes.length - 1; i >= 0; --i) {
+        const attribute = attributes[i];
+        const name = attribute && attribute.name;
+        if (typeof name === 'string') {
+          try {
+            removeAttribute(root, name);
+          } catch (_) {
+            /* Best-effort teardown */
+          }
+        }
+      }
+    }
+  };
+
+  /**
+   * _collectLiveNodes
+   *
+   * Every node reachable from `root`, in document order: its light-DOM
+   * subtree plus the subtrees of open attached shadow roots, recursively
+   * (each ShadowRoot is listed right after its host, then its content).
+   * <template>.content is not entered - its nodes live in an inert document
+   * and neither fetch resources nor run handlers. Closed shadow roots are not
+   * reachable from script at all. Iterative and clobber-safe (cached
+   * getters), like _sanitizeAttachedShadowRoots, so a deep or clobbering
+   * tree can neither overflow the call stack nor hide a subtree.
+   *
+   * @param root the in-place root
+   * @return the nodes, root first
+   */
+  const _collectLiveNodes = function (root: Node): Node[] {
+    const nodes: Node[] = [];
+    const stack: Node[] = [root];
+
+    while (stack.length > 0) {
+      const node = arrayPop(stack);
+      arrayPush(nodes, node);
+
+      /* Pushed first, so processed after the host's light children. */
+      if (_readNodeType(node) === NODE_TYPE.element) {
+        const shadowRoot = getShadowRoot(node);
+        if (_isDocumentFragment(shadowRoot)) {
+          arrayPush(stack, shadowRoot);
+        }
+      }
+
+      const childNodes = getChildNodes(node);
+      if (childNodes) {
+        for (let i = childNodes.length - 1; i >= 0; --i) {
+          arrayPush(stack, childNodes[i]);
+        }
+      }
+    }
+
+    return nodes;
+  };
+
+  /**
+   * _neutralizeEscapedElements
+   *
+   * IN_PLACE completion of the audit-5 F1 invariant, keyed on the tree
+   * rather than on DOMPurify.removed: every element that was under the root
+   * when sanitize() started, and is no longer under it now, has its
+   * non-allow-listed attributes stripped before sanitize() returns or
+   * rethrows.
+   *
+   * DOMPurify.removed only lists what DOMPurify itself removed, and
+   * _handleHookDetachedNode only notices a hook detaching the node it was
+   * called for. Anything else that leaves the tree mid-walk - a hook
+   * removing the current node's parent/ancestor or a not-yet-visited
+   * sibling, a hook moving a subtree out of the root, an
+   * uponSanitizeShadowNode hook, or a page custom element's
+   * attributeChangedCallback reacting to one of our own removeAttribute
+   * calls - takes its subtree out of the walker's reach unsanitized, and a
+   * handler there (an <img onerror> that started loading when the caller
+   * built the live tree) fires in page scope after we return. Comparing a
+   * snapshot taken before any hook or reaction could run against what is
+   * still reachable covers every such route at once, including ones not
+   * yet thought of.
+   *
+   * Strips per element rather than per detached subtree: each descendant of
+   * an escaped subtree is itself in the snapshot, so this stays linear in
+   * tree size. Elements DOMPurify removed are stripped too, which is
+   * idempotent for subtrees that were already neutralized.
+   *
+   * @param root the in-place root
+   * @param before the root's nodes, collected before the walk
+   */
+  const _neutralizeEscapedElements = function (
+    root: Node,
+    before: Node[]
+  ): void {
+    const reachable = setCreate();
+    arrayForEach(_collectLiveNodes(root), (node: Node) => {
+      if (_readNodeType(node) === NODE_TYPE.element) {
+        setAdd(reachable, node);
+      }
+    });
+    arrayForEach(before, (node: Node) => {
+      if (
+        _readNodeType(node) === NODE_TYPE.element &&
+        !setHas(reachable, node)
+      ) {
+        _stripDisallowedAttributes(node as Element);
+      }
+    });
+  };
+
+  /* Upper bound on _sanitizeUnvisitedNodes rounds; see there. */
+  const MAX_UNVISITED_ROUNDS = 8;
+
+  /**
+   * _sanitizeUnvisitedNodes
+   *
+   * IN_PLACE completion of the walk itself. A NodeIterator only moves
+   * forward, so a node that a hook or a page custom-element reaction moves
+   * from a not-yet-visited position to one the walker has already passed
+   * (`root.insertBefore(later, root.firstChild)`, an attributeChangedCallback
+   * reordering its siblings, ...) is never visited: it stays in the returned
+   * tree with its handlers, URLs and disallowed tags intact. It is still
+   * under the root, so _neutralizeEscapedElements does not touch it either.
+   *
+   * After the main walk, every node that was under the root when sanitize()
+   * started, is still under it (light DOM or an open shadow root), and was
+   * never processed, gets the normal per-node treatment, hooks included, in
+   * document order. Nodes a hook created are left alone, as before: only the
+   * snapshot (the caller's, i.e. potentially attacker-built, nodes) is
+   * re-walked. Sanitizing can run hooks that move nodes again, so this loops
+   * until nothing is pending, and fails closed (throws into the walk's
+   * exception barrier, which strips the root bare) if the tree is still
+   * changing after MAX_UNVISITED_ROUNDS rounds.
+   *
+   * @param root the in-place root
+   * @param before the root's nodes, collected before the walk
+   */
+  const _sanitizeUnvisitedNodes = function (root: Node, before: Node[]): void {
+    const visited = IN_PLACE_VISITED;
+    /* Built on first need only: in the common case (nothing moved) every
+       live node is in `visited` and the snapshot set is never consulted. */
+    let original: Set<unknown> | null = null;
+    const getOriginal = (): Set<unknown> => {
+      if (!original) {
+        original = setCreate();
+        arrayForEach(before, (beforeNode: Node) => {
+          setAdd(original, beforeNode);
+        });
+      }
+
+      return original;
+    };
+
+    for (let round = 0; ; round++) {
+      const live = _collectLiveNodes(root);
+      const containers: Node[] = [root];
+      let pending = false;
+
+      arrayForEach(live, (node: Node) => {
+        if (_readNodeType(node) === NODE_TYPE.documentFragment) {
+          /* An open shadow root reached from a host under the root. */
+          arrayPush(containers, node);
+        } else if (!pending && !setHas(visited, node)) {
+          pending = setHas(getOriginal(), node);
+        }
+      });
+
+      if (!pending) {
+        return;
+      }
+
+      if (round >= MAX_UNVISITED_ROUNDS) {
+        throw typeErrorCreate(
+          'the tree kept changing during in-place sanitization; ' +
+            'refusing to return it'
+        );
+      }
+
+      arrayForEach(containers, (container: Node, index: number) => {
+        _sanitizeUnvisitedIn(container, index > 0, root, getOriginal());
+      });
+    }
+  };
+
+  /**
+   * _sanitizeUnvisitedIn
+   *
+   * One _sanitizeUnvisitedNodes pass over one container (the root, or an
+   * open shadow root under it): the main walk's per-node treatment, applied
+   * only to snapshot nodes not yet processed.
+   *
+   * @param container the root or an open shadow root
+   * @param inShadow whether container is a shadow root
+   * @param root the in-place root
+   * @param original the root's nodes collected before the walk, as a set
+   */
+  const _sanitizeUnvisitedIn = function (
+    container: Node,
+    inShadow: boolean,
+    root: Node,
+    original: Set<unknown>
+  ): void {
+    const iterator = _createNodeIterator(container);
+    let node: Node | null;
+    while ((node = iterator.nextNode())) {
+      if (!setHas(original, node) || setHas(IN_PLACE_VISITED, node)) {
+        continue;
+      }
+
+      if (inShadow) {
+        _executeHooks(hooks.uponSanitizeShadowNode, node, null);
+      }
+
+      _sanitizeElements(node, root);
+      _sanitizeAttributes(node as Element, root);
+      if (_isDocumentFragment((node as HTMLTemplateElement).content)) {
+        _sanitizeShadowDOM((node as HTMLTemplateElement).content);
+      }
+    }
+  };
+
+  /**
+   * _markVisited
+   *
+   * IN_PLACE: remember that _sanitizeElements processed `node`
+   * (see _sanitizeUnvisitedNodes). No-op outside IN_PLACE.
+   *
+   * @param node the node being processed
+   */
+  const _markVisited = function (node: Node): void {
+    if (IN_PLACE_VISITED) {
+      setAdd(IN_PLACE_VISITED, node);
+    }
+  };
+
+  /**
+   * _handleHookDetachedNode
+   *
+   * A hook may have detached the node from the tree - the documented
+   * node.remove() hook pattern - used after each per-node hook site in
+   * _sanitizeElements and _sanitizeAttributes. Per the cached, unclobberable
+   * parentNode getter the node is genuinely out of the tree, so it can reach
+   * neither the serialized output nor an IN_PLACE live tree; treat it as
+   * removed and stop processing it. Without this guard, the removal checks
+   * would call _forceRemove on a parentless node and hit the REPORT-3
+   * fail-closed throw - which exists for nodes DOMPurify wants gone but
+   * *cannot* detach (clobbered / parentless roots), the opposite of a node
+   * that is already safely gone. The walk root is exempt: a detached
+   * IN_PLACE root is legitimate input and must still be fully sanitized,
+   * and a kill-decision on it must keep hitting the REPORT-3 throw.
+   *
+   * Nodes detached by hooks stay the hook's responsibility for placement:
+   * they are not recorded in DOMPurify.removed. But a hook-detached subtree
+   * can still hold a queued resource-event handler - e.g. an <img onerror>
+   * that began loading when the caller built the live tree - which fires in
+   * page scope after sanitize returns even though the handler never reached
+   * the returned tree. So on the IN_PLACE path we neutralize the detached
+   * subtree inline, stripping its non-allow-listed attributes. This only
+   * sees the node the hook was called for; a hook that detaches some OTHER
+   * node (an ancestor, a later sibling) is caught by
+   * _neutralizeEscapedElements at the end of the call.
+   *
+   * @param currentNode the node a hook may have detached
+   * @param root the current walk root
+   * @return true if the node is detached and now handled, false otherwise
+   */
+  const _handleHookDetachedNode = function (
+    currentNode: Node,
+    root: Node
+  ): boolean {
+    if (currentNode === root || getParentNode(currentNode) !== null) {
+      return false;
+    }
+
+    if (IN_PLACE) {
+      _neutralizeSubtree(currentNode);
+    }
+
+    return true;
+  };
+
+  /**
    * _sanitizeElements
    *
    * @protect nodeName
    * @protect textContent
    * @protect removeChild
    * @param currentNode to check for permission to exist
+   * @param root the root of the walk currently in progress
    * @return true if node was killed, false if left alive
    */
-  const _sanitizeElements = function (currentNode: any): boolean {
+  const _sanitizeElements = function (currentNode: any, root: Node): boolean {
     let content = null;
+
+    /* IN_PLACE: remember the node was processed (see _sanitizeUnvisitedNodes). */
+    _markVisited(currentNode);
 
     /* Execute a hook if present */
     _executeHooks(hooks.beforeSanitizeElements, currentNode, null);
+
+    /* A hook may have detached the node - treat it as removed (see
+       _handleHookDetachedNode for the full rationale). */
+    if (_handleHookDetachedNode(currentNode, root)) {
+      return true;
+    }
 
     /* Check if element is clobbered or can clobber */
     if (_isClobbered(currentNode)) {
@@ -1549,6 +1966,15 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       tagName,
       allowedTags: ALLOWED_TAGS,
     });
+
+    /* A hook may have detached the node - the documented node.remove() hook
+       pattern. Treat it as removed: running the removal checks below on it
+       would make _forceRemove() hit its parentless-node throw, the opposite
+       of a node that is already safely gone. On the IN_PLACE path the
+       detached subtree is neutralized first (see _handleHookDetachedNode). */
+    if (_handleHookDetachedNode(currentNode, root)) {
+      return true;
+    }
 
     /* Detect mXSS attempts abusing namespace confusion */
     if (
@@ -1621,7 +2047,12 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
           regExpTest(CUSTOM_ELEMENT_HANDLING.tagNameCheck, tagName)
         ) {
           _executeHooks(hooks.afterSanitizeElements, currentNode, null);
-          return false;
+
+          /* The hook may have detached the kept custom element. Same
+             IN_PLACE hazard as the before/upon sites: neutralize the
+             detached subtree before the walker skips past it (see
+             _handleHookDetachedNode). */
+          return _handleHookDetachedNode(currentNode, root);
         }
 
         if (
@@ -1629,7 +2060,9 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
           CUSTOM_ELEMENT_HANDLING.tagNameCheck(tagName)
         ) {
           _executeHooks(hooks.afterSanitizeElements, currentNode, null);
-          return false;
+
+          /* Same detach re-check as above. */
+          return _handleHookDetachedNode(currentNode, root);
         }
       }
 
@@ -1693,7 +2126,13 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     /* Execute a hook if present */
     _executeHooks(hooks.afterSanitizeElements, currentNode, null);
 
-    return false;
+    /* The afterSanitizeElements hook is the documented place for
+       node.remove() policies, and a detach here is invisible to every later
+       pass: the iterator advances past the detached subtree, so its
+       descendants are never visited, and hook-detached nodes are not in
+       DOMPurify.removed. Apply the same detach-neutralization invariant as
+       the before/upon sites: true (removed) if the hook detached the node. */
+    return _handleHookDetachedNode(currentNode, root);
   };
 
   /**
@@ -1845,10 +2284,22 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
    * @protect setAttribute
    *
    * @param currentNode to sanitize
+   * @param root the current walk root
    */
-  const _sanitizeAttributes = function (currentNode: Element): void {
+  const _sanitizeAttributes = function (
+    currentNode: Element,
+    root: Node
+  ): void {
     /* Execute a hook if present */
     _executeHooks(hooks.beforeSanitizeAttributes, currentNode, null);
+
+    /* A hook may have detached the node - the attribute hooks can detach
+       exactly like the element hooks can, and the walker will not revisit
+       the detached subtree. Treat it as removed and, on the IN_PLACE path,
+       neutralize it (see _handleHookDetachedNode for the full rationale). */
+    if (_handleHookDetachedNode(currentNode, root)) {
+      return;
+    }
 
     const { attributes } = currentNode;
 
@@ -1921,8 +2372,17 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
         continue;
       }
 
-      /* Make sure we cannot easily use animated hrefs, even if animations are allowed */
-      if (lcName === 'attributename' && stringMatch(value, 'href')) {
+      /* Make sure we cannot easily use animated hrefs, even if animations are
+         allowed. Compared case-insensitively on purpose: in
+         application/xhtml+xml mode lcName keeps its case, and the real SVG
+         attribute is spelled attributeName, which 'attributename' would
+         never match (GHSA-c6gr-qvv4-5v3f). In XHTML a lowercase
+         `attributename` is not the SMIL attribute, so also stripping it
+         there costs nothing. */
+      if (
+        stringToLowerCase(name) === 'attributename' &&
+        stringMatch(value, 'href')
+      ) {
         _removeAttribute(name, currentNode);
         continue;
       }
@@ -2010,6 +2470,11 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
 
     /* Execute a hook if present */
     _executeHooks(hooks.afterSanitizeAttributes, currentNode, null);
+
+    /* Same detach re-check as after beforeSanitizeAttributes: this is the
+       last hook that runs for the node, so a detach here would otherwise
+       hand the caller a live, handler-bearing subtree. */
+    _handleHookDetachedNode(currentNode, root);
   };
 
   /**
@@ -2029,10 +2494,10 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       _executeHooks(hooks.uponSanitizeShadowNode, shadowNode, null);
 
       /* Sanitize tags and elements */
-      _sanitizeElements(shadowNode);
+      _sanitizeElements(shadowNode, fragment);
 
       /* Check attributes next */
-      _sanitizeAttributes(shadowNode);
+      _sanitizeAttributes(shadowNode, fragment);
 
       /* Deep shadow DOM detected.
          Realm-safe check (GHSA-hpcv-96wg-7vj8): use nodeType against the
@@ -2249,6 +2714,12 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
        sanitized copy while leaving the caller's node — which in-place callers
        keep using and whose return value they ignore — unsanitized. REPORT-2. */
     const inPlace = IN_PLACE && typeof dirty !== 'string' && _isNode(dirty);
+    /* IN_PLACE only: the root's nodes before any hook or custom-element
+       reaction can run, for _neutralizeEscapedElements and
+       _sanitizeUnvisitedNodes; and the visit-tracking state of any outer
+       sanitize() call this one may be nested in, restored on every exit. */
+    let inPlaceNodes: Node[] = [];
+    const outerVisited = IN_PLACE_VISITED;
 
     if (inPlace) {
       /* Do some early pre-sanitization to avoid unsafe root nodes.
@@ -2284,9 +2755,28 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
         );
       }
 
+      /* Snapshot the root's nodes now: the root pre-flight above runs no
+         hooks, and everything from the shadow pre-pass on can detach or move
+         nodes (hooks, custom-element reactions). See
+         _neutralizeEscapedElements and _sanitizeUnvisitedNodes. Visit
+         tracking starts here too, so the shadow pre-pass is recorded. */
+      inPlaceNodes = _collectLiveNodes(dirty as Node);
+      IN_PLACE_VISITED = setCreate();
+
       /* Sanitize attached shadow roots before the main iterator runs.
-         The iterator does not descend into shadow trees. */
-      _sanitizeAttachedShadowRoots(dirty as Node);
+         The iterator does not descend into shadow trees. Same fail-closed
+         barrier as the main walk: a hook or custom-element reaction inside a
+         shadow root could abort this pre-pass before the walk runs, which
+         would otherwise leave the entire live tree unsanitized. */
+      try {
+        _sanitizeAttachedShadowRoots(dirty as Node);
+      } catch (error) {
+        IN_PLACE_VISITED = outerVisited;
+        _neutralizeRoot(dirty as Node);
+        _neutralizeEscapedElements(dirty as Node, inPlaceNodes);
+
+        throw error;
+      }
     } else if (_isNode(dirty)) {
       /* If dirty is a DOM element, append to an empty document to avoid
          elements being stripped by the parser */
@@ -2340,27 +2830,68 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     }
 
     /* Get node iterator */
-    const nodeIterator = _createNodeIterator(inPlace ? dirty : body);
+    const walkRoot: Node = inPlace ? (dirty as Node) : body;
 
-    /* Now start iterating over the created document */
-    while ((currentNode = nodeIterator.nextNode())) {
-      /* Sanitize tags and elements */
-      _sanitizeElements(currentNode);
+    /* Now start iterating over the created document.
+       The IN_PLACE walk runs inside an exception barrier: a hook, a
+       re-entrant custom-element reaction, or a tree that will not stop
+       changing behind the walker (_sanitizeUnvisitedNodes) can abort it, and
+       without the barrier the caller's live tree would be left half-sanitized
+       with the unvisited tail still armed. _createNodeIterator is inside the
+       barrier too, so the visit-tracking state is restored on every exit. On
+       any throw we fail closed - strip the in-place root bare and defuse
+       whatever already left it - then rethrow so the existing throw contract
+       is preserved. */
+    try {
+      const nodeIterator = _createNodeIterator(walkRoot);
+      while ((currentNode = nodeIterator.nextNode())) {
+        /* Sanitize tags and elements */
+        _sanitizeElements(currentNode, walkRoot);
 
-      /* Check attributes next */
-      _sanitizeAttributes(currentNode);
+        /* Check attributes next */
+        _sanitizeAttributes(currentNode, walkRoot);
 
-      /* Shadow DOM detected, sanitize it.
-         Realm-safe check (GHSA-hpcv-96wg-7vj8): nodeType-based detection
-         instead of instanceof, so foreign-realm <template>.content is
-         walked correctly. */
-      if (_isDocumentFragment(currentNode.content)) {
-        _sanitizeShadowDOM(currentNode.content);
+        /* Shadow DOM detected, sanitize it.
+           Realm-safe check (GHSA-hpcv-96wg-7vj8): nodeType-based detection
+           instead of instanceof, so foreign-realm <template>.content is
+           walked correctly. */
+        if (_isDocumentFragment(currentNode.content)) {
+          _sanitizeShadowDOM(currentNode.content);
+        }
       }
+
+      /* Nodes a hook or reaction moved behind the walker were never
+         visited; sanitize them before returning. Inside the barrier, so a
+         failure (or a tree that will not stop changing) fails closed. */
+      if (inPlace) {
+        _sanitizeUnvisitedNodes(dirty as Node, inPlaceNodes);
+        IN_PLACE_VISITED = outerVisited;
+      }
+    } catch (error) {
+      if (inPlace) {
+        IN_PLACE_VISITED = outerVisited;
+        _neutralizeRoot(dirty as Node);
+        /* _neutralizeRoot only reaches what is still under the root. Also
+           defuse anything that left it by another route (hooks,
+           custom-element reactions, DOMPurify's own removals) before the
+           abort, so a queued handler on it cannot fire in page scope after
+           we rethrow. */
+        _neutralizeEscapedElements(dirty as Node, inPlaceNodes);
+      }
+
+      throw error;
     }
 
     /* If we sanitized `dirty` in-place, return it. */
     if (inPlace) {
+      /* DOMPurify.removed only lists DOMPurify's own removals. Also defuse
+         every element that left the root by any other route during the call
+         - a hook removing an ancestor or a not-yet-visited sibling, a hook
+         moving a subtree out, a page custom element's reaction - which the
+         walk could no longer reach. Before the root-removed throw, so that
+         exit is fail-closed too. */
+      _neutralizeEscapedElements(dirty as Node, inPlaceNodes);
+
       /* Detect the one shape that cannot be made safe: the in-place ROOT was
          itself force-removed during the walk (a rawtext root killed by the
          mXSS probe, a clobbered root, an mXSS-canary root, …). An attached
