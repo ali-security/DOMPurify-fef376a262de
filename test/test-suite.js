@@ -6411,6 +6411,109 @@
       }
     );
 
+    QUnit.test(
+      'throws instead of returning a force-removed rawtext root (mXSS reparse)',
+      (assert) => {
+        // A <style> passed as the IN_PLACE root whose text content already
+        // carries its own end tag is force-removed by the mXSS probe: its
+        // literal serialization ("</style><img ...>") re-opens markup on an
+        // HTML reparse. Because the root is attached, _forceRemove detaches it
+        // without reaching its parentless-root throw; attribute sanitization
+        // cancels the attribute axis (the onclick below) but cannot defang
+        // rawtext text, so the detached root must not be handed back to the
+        // caller. Fail closed — assert the return contract, not merely a
+        // scrubbed textContent, so a future refactor cannot pass by defanging
+        // text while still returning.
+        const dirty = document.createElement('style');
+        dirty.setAttribute('onclick', 'alert(1)');
+        dirty.textContent = '</style><img src=x onerror=alert(1)>';
+        document.body.appendChild(dirty);
+
+        assert.throws(
+          () => DOMPurify.sanitize(dirty, { IN_PLACE: true }),
+          /refusing to sanitize in place/,
+          'force-removed rawtext root is not returned'
+        );
+        assert.ok(
+          DOMPurify.removed.some((entry) => entry.element === dirty),
+          'root was recorded as removed during the aborted call'
+        );
+
+        if (dirty.parentNode) {
+          dirty.parentNode.removeChild(dirty);
+        }
+        window.xssed = false;
+      }
+    );
+
+    QUnit.test(
+      'still returns the root when a rawtext CHILD (not the root) is removed',
+      (assert) => {
+        // The fail-closed guard must fire ONLY when the ROOT itself is
+        // force-removed. A dangerous rawtext child is detached from the
+        // returned root as usual; the root remains safe to return, so the
+        // guard must not over-trigger on ordinary child removals.
+        const dirty = document.createElement('div');
+        dirty.innerHTML = '<span>ok</span>';
+        const style = document.createElement('style');
+        style.textContent = '</style><img src=x onerror=alert(1)>';
+        dirty.appendChild(style);
+        document.body.appendChild(dirty);
+
+        const clean = DOMPurify.sanitize(dirty, { IN_PLACE: true });
+        assert.equal(clean, dirty, 'returns the input root');
+        assert.equal(
+          dirty.querySelector('style'),
+          null,
+          'dangerous rawtext child removed from the returned root'
+        );
+        assert.equal(
+          dirty.querySelector('span').textContent,
+          'ok',
+          'safe sibling content preserved'
+        );
+
+        if (dirty.parentNode) {
+          dirty.parentNode.removeChild(dirty);
+        }
+        window.xssed = false;
+      }
+    );
+
+    // The same root-kill shape for the other rawtext elements a caller can
+    // allow via ADD_TAGS: each serializes its text literally, so a detached
+    // root carrying "</tag><img onerror>" re-opens markup on store-and-rerender
+    // and must not be handed back.
+    ['xmp', 'noembed', 'noframes'].forEach((tag) => {
+      QUnit.test(
+        'throws instead of returning a force-removed attached <' +
+          tag +
+          '> root (mXSS reparse)',
+        (assert) => {
+          const dirty = document.createElement(tag);
+          dirty.textContent = '</' + tag + '><img src=x onerror=alert(1)>';
+          document.body.appendChild(dirty);
+
+          try {
+            assert.throws(
+              () =>
+                DOMPurify.sanitize(dirty, {
+                  IN_PLACE: true,
+                  ADD_TAGS: [tag],
+                }),
+              /refusing to sanitize in place/,
+              'force-removed attached <' + tag + '> root is not returned'
+            );
+          } finally {
+            if (dirty.parentNode) {
+              dirty.parentNode.removeChild(dirty);
+            }
+            window.xssed = false;
+          }
+        }
+      );
+    });
+
     // =======================================================================
     // Security regression — GHSA-vxr8-fq34-vvx9 (CVE-2026-65899):
     // a caller-supplied TRUSTED_TYPES_POLICY must not outlive its config,
