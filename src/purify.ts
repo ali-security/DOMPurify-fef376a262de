@@ -169,6 +169,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
   const cloneNode = lookupGetter(ElementPrototype, 'cloneNode');
   const remove = lookupGetter(ElementPrototype, 'remove');
   const getNextSibling = lookupGetter(ElementPrototype, 'nextSibling');
+  const closest = lookupGetter(ElementPrototype, 'closest');
   const getChildNodes = lookupGetter(ElementPrototype, 'childNodes');
   const getParentNode = lookupGetter(ElementPrototype, 'parentNode');
   const getShadowRoot = lookupGetter(ElementPrototype, 'shadowRoot');
@@ -1324,6 +1325,11 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
 
   /* Elements that hold table structure, and what the parser lets them hold */
   const TABLE_STRUCTURE = 'table,tbody,thead,tfoot,tr,colgroup';
+  const TABLE_PARTS = 'caption,col,colgroup,tbody,td,tfoot,th,thead,tr';
+  const TABLE_REORDERING_PARTS =
+    'caption caption,caption col,caption colgroup,caption tbody,caption td,caption tfoot,caption th,caption thead,caption tr,' +
+    'td caption,td col,td colgroup,td tbody,td td,td tfoot,td th,td thead,td tr,' +
+    'th caption,th col,th colgroup,th tbody,th td,th tfoot,th th,th thead,th tr';
   const TABLE_CONTENT = addToSet({}, [
     'caption',
     'colgroup',
@@ -1389,6 +1395,87 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
   };
 
   /**
+   * Whether a table part sits inside a cell or caption with no table between,
+   * a shape the parser repairs by closing the cell or caption and moving the
+   * text that follows.
+   *
+   * @param root The root whose table nesting should be checked.
+   * @return true if the parser would reorder table content on a reparse
+   */
+  const _tablePartReorders = function (root: Element): boolean {
+    if (PARSER_MEDIA_TYPE === 'application/xhtml+xml') {
+      return false;
+    }
+
+    /* A table part with no table above it. As the child of template content
+       the parser moves text between such parts to the end of the content;
+       anywhere else the same happens once the markup is parsed inside a
+       <template> or a table. The parser itself never leaves a part there:
+       it takes nesting past its depth limit, or markup patched in. */
+    const bareParts = root.querySelectorAll?.(TABLE_PARTS);
+    let reorders = false;
+    if (bareParts) {
+      arrayForEach(bareParts, (part: Element) => {
+        reorders = reorders || !closest(part, 'table');
+      });
+    }
+
+    if (reorders) {
+      return true;
+    }
+
+    const parts = root.querySelectorAll?.(TABLE_REORDERING_PARTS);
+    if (!parts || parts.length === 0) {
+      return false;
+    }
+
+    arrayForEach(parts, (part: Element) => {
+      if (reorders) {
+        return;
+      }
+
+      const parent = getParentNode(part);
+      const nearest =
+        parent && _readNodeType(parent) === NODE_TYPE.element
+          ? closest(parent, 'table,caption,td,th')
+          : null;
+
+      if (nearest && stringToLowerCase(_readNodeName(nearest)) !== 'table') {
+        reorders = true;
+      }
+    });
+
+    return reorders;
+  };
+
+  /* Characters that begin / end a template marker across a text boundary */
+  const MARKER_TAIL_CHARS = '{}%$<';
+  const MARKER_HEAD_CHARS = '{}%>';
+
+  /**
+   * Whether any two text nodes could complete a marker if reordering brought
+   * them together.
+   *
+   * @param trailing characters ending text nodes
+   * @param leading characters starting text nodes
+   * @return true if a marker pair is possible
+   */
+  const _mayFormMarker = function (trailing: string, leading: string): boolean {
+    return (
+      (stringIndexOf(trailing, '{') !== -1 &&
+        stringIndexOf(leading, '{') !== -1) ||
+      (stringIndexOf(trailing, '}') !== -1 &&
+        stringIndexOf(leading, '}') !== -1) ||
+      (stringIndexOf(trailing, '$') !== -1 &&
+        stringIndexOf(leading, '{') !== -1) ||
+      (stringIndexOf(trailing, '<') !== -1 &&
+        stringIndexOf(leading, '%') !== -1) ||
+      (stringIndexOf(trailing, '%') !== -1 &&
+        stringIndexOf(leading, '>') !== -1)
+    );
+  };
+
+  /**
    * _scrubOwnCharacterData
    *
    * Non-recursive core of _scrubTemplateExpressions: normalize `node` and
@@ -1416,6 +1503,9 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       null
     );
     let previousText: CharacterData | null = null;
+    const trailingHalfNodes: CharacterData[] = [];
+    let trailingChars = '';
+    let leadingChars = '';
 
     let currentNode = walker.nextNode() as CharacterData | null;
     while (currentNode) {
@@ -1435,6 +1525,18 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
          nested form. If their boundary completes a marker, scrub the previous
          text as if the next character belonged to it. */
       if (data && _readNodeType(currentNode) === NODE_TYPE.text) {
+        const first = data[0];
+        const last = data.slice(-1);
+
+        if (stringIndexOf(MARKER_TAIL_CHARS, last) !== -1) {
+          trailingChars += last;
+          arrayPush(trailingHalfNodes, currentNode);
+        }
+
+        if (stringIndexOf(MARKER_HEAD_CHARS, first) !== -1) {
+          leadingChars += first;
+        }
+
         if (previousText) {
           const tail = previousText.data;
           // eslint-disable-next-line unicorn/prefer-at
@@ -1448,6 +1550,22 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       }
 
       currentNode = walker.nextNode() as CharacterData | null;
+    }
+
+    /* In a tree the parser repairs by moving text on a reparse, a marker can
+       form between text nodes that were not adjacent here. Strip the trailing
+       marker half off every text node in that case. */
+    if (
+      _mayFormMarker(trailingChars, leadingChars) &&
+      _tablePartReorders(node)
+    ) {
+      arrayForEach(trailingHalfNodes, (textNode: CharacterData) => {
+        textNode.data = stringReplace(
+          textNode.data,
+          EXPRESSIONS.TMPL_MARKER_TRAILING,
+          ''
+        );
+      });
     }
   };
 
