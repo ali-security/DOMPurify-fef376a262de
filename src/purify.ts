@@ -1585,12 +1585,24 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       ) &&
         !ALLOWED_TAGS[tagName])
     ) {
-      /* Check if we have a custom element to handle */
+      /* Check if we have a custom element to handle.
+         A false return keeps a custom element allowed via
+         CUSTOM_ELEMENT_HANDLING and exits _sanitizeElements early. Run
+         afterSanitizeElements on it first so the
+         element-hook lifecycle matches normal allowlisted elements: a
+         security policy applied in this hook (e.g. stripping an attribute
+         from every surviving element) must not silently skip kept custom
+         elements (GHSA-c2j3-45gr-mqc4). This mirrors the normal-element
+         tail below - the hook runs, then the walker's subsequent
+         _sanitizeAttributes pass sanitizes the element's attributes. The
+         deliberately skipped namespace and fallback-tag removal checks stay
+         skipped; they are removal decisions, not the hook contract. */
       if (!FORBID_TAGS[tagName] && _isBasicCustomElement(tagName)) {
         if (
           CUSTOM_ELEMENT_HANDLING.tagNameCheck instanceof RegExp &&
           regExpTest(CUSTOM_ELEMENT_HANDLING.tagNameCheck, tagName)
         ) {
+          _executeHooks(hooks.afterSanitizeElements, currentNode, null);
           return false;
         }
 
@@ -1598,6 +1610,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
           CUSTOM_ELEMENT_HANDLING.tagNameCheck instanceof Function &&
           CUSTOM_ELEMENT_HANDLING.tagNameCheck(tagName)
         ) {
+          _executeHooks(hooks.afterSanitizeElements, currentNode, null);
           return false;
         }
       }
