@@ -28,6 +28,7 @@ import {
   regExpTest,
   isRegex,
   typeErrorCreate,
+  lookupAccessor,
   lookupGetter,
   create,
   objectHasOwnProperty,
@@ -172,6 +173,17 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     Node && Node.prototype ? lookupGetter(Node.prototype, 'nodeType') : null;
   const getNodeName =
     Node && Node.prototype ? lookupGetter(Node.prototype, 'nodeName') : null;
+
+  /* Element namespace through the cached Element.prototype getter, so a live
+     node's own-property override (Object.defineProperty) cannot steer
+     namespace decisions; direct read where the getter does not exist. Only
+     call this on Elements - the getter throws on other node types. */
+  const getNamespaceURI = lookupAccessor(ElementPrototype, 'namespaceURI');
+  const _readNamespaceURI = function (element: Element): string | null {
+    return getNamespaceURI
+      ? getNamespaceURI(element)
+      : (element as any).namespaceURI;
+  };
 
   // As per issue #47, the web-components registry is inherited by a
   // new document created via createHTMLDocument. As per the spec
@@ -779,7 +791,10 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       emptyHTML = trustedTypesPolicy.createHTML('');
     } else {
       // Uninitialized policy, attempt to initialize the internal dompurify policy.
-      if (trustedTypesPolicy === undefined) {
+      if (
+        trustedTypesPolicy === undefined &&
+        cfg.TRUSTED_TYPES_POLICY !== null
+      ) {
         trustedTypesPolicy = _createTrustedTypesPolicy(
           trustedTypes,
           currentScript
@@ -787,7 +802,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       }
 
       // If creating the internal policy succeeded sign internal variables.
-      if (trustedTypesPolicy !== null && typeof emptyHTML === 'string') {
+      if (trustedTypesPolicy && typeof emptyHTML === 'string') {
         emptyHTML = trustedTypesPolicy.createHTML('');
       }
     }
@@ -845,25 +860,43 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
    *  return. Return true otherwise.
    */
   const _checkValidNamespace = function (element: Element): boolean {
-    let parent = getParentNode(element);
+    /* Read names and namespaces through the cached prototype getters, never
+       the instance properties. A live IN_PLACE node can carry own-property
+       overrides of tagName / namespaceURI (Object.defineProperty) that would
+       otherwise steer the classification below: a namespace-confused node
+       posing as a plain HTML element, or a parent posing as an integration
+       point. Same root cause as GHSA-x4vx-rjvf-j5p4 (nodeName); for elements
+       nodeName is the tagName. */
+    const elementNamespace = _readNamespaceURI(element);
+    const tagName = stringToLowerCase(
+      getNodeName ? getNodeName(element) : element.nodeName
+    );
 
-    // In JSDOM, if we're inside shadow DOM, then parentNode
-    // can be null. We just simulate parent in this case.
-    if (!parent || !parent.tagName) {
-      parent = {
-        namespaceURI: NAMESPACE,
-        tagName: 'template',
-      };
+    // A missing parent (JSDOM inside shadow DOM) or a non-element parent
+    // (DocumentFragment, ShadowRoot, Document) is simulated as a <template>
+    // in the configured namespace, as before.
+    const parentNode = getParentNode(element);
+    let parent: { namespaceURI: string | null };
+    let parentTagName: string;
+    if (
+      parentNode &&
+      (getNodeType ? getNodeType(parentNode) : parentNode.nodeType) ===
+        NODE_TYPE.element
+    ) {
+      parent = { namespaceURI: _readNamespaceURI(parentNode) };
+      parentTagName = stringToLowerCase(
+        getNodeName ? getNodeName(parentNode) : parentNode.nodeName
+      );
+    } else {
+      parent = { namespaceURI: NAMESPACE };
+      parentTagName = 'template';
     }
 
-    const tagName = stringToLowerCase(element.tagName);
-    const parentTagName = stringToLowerCase(parent.tagName);
-
-    if (!ALLOWED_NAMESPACES[element.namespaceURI]) {
+    if (!ALLOWED_NAMESPACES[elementNamespace]) {
       return false;
     }
 
-    if (element.namespaceURI === SVG_NAMESPACE) {
+    if (elementNamespace === SVG_NAMESPACE) {
       // The only way to switch from HTML namespace to SVG
       // is via <svg>. If it happens via any other tag, then
       // it should be killed.
@@ -887,7 +920,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       return Boolean(ALL_SVG_TAGS[tagName]);
     }
 
-    if (element.namespaceURI === MATHML_NAMESPACE) {
+    if (elementNamespace === MATHML_NAMESPACE) {
       // The only way to switch from HTML namespace to MathML
       // is via <math>. If it happens via any other tag, then
       // it should be killed.
@@ -906,7 +939,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       return Boolean(ALL_MATHML_TAGS[tagName]);
     }
 
-    if (element.namespaceURI === HTML_NAMESPACE) {
+    if (elementNamespace === HTML_NAMESPACE) {
       // The only way to switch from SVG to HTML is via
       // HTML integration points, and from MathML to HTML
       // is via MathML text integration points
@@ -935,7 +968,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     // For XHTML and XML documents that support custom namespaces
     if (
       PARSER_MEDIA_TYPE === 'application/xhtml+xml' &&
-      ALLOWED_NAMESPACES[element.namespaceURI]
+      ALLOWED_NAMESPACES[elementNamespace]
     ) {
       return true;
     }
@@ -1327,7 +1360,9 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     }
 
     /* Now let's check the element's type and name */
-    const tagName = transformCaseFunc(currentNode.nodeName);
+    const tagName = transformCaseFunc(
+      getNodeName ? getNodeName(currentNode) : currentNode.nodeName
+    );
 
     /* Execute a hook if present */
     _executeHooks(hooks.uponSanitizeElement, currentNode, {
@@ -1347,11 +1382,16 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       return true;
     }
 
-    /* Remove risky CSS construction leading to mXSS */
+    /* Remove risky CSS construction leading to mXSS. The namespace goes
+       through the cached getter (see _checkValidNamespace), and only for
+       Elements: the getter throws on other node types, and a processing
+       instruction's nodeName is its target, which can be "style". */
     if (
       SAFE_FOR_XML &&
-      currentNode.namespaceURI === HTML_NAMESPACE &&
       tagName === 'style' &&
+      (getNodeType ? getNodeType(currentNode) : currentNode.nodeType) ===
+        NODE_TYPE.element &&
+      _readNamespaceURI(currentNode) === HTML_NAMESPACE &&
       _isNode(currentNode.firstElementChild)
     ) {
       _forceRemove(currentNode);
@@ -1709,7 +1749,9 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       }
 
       /* Is `value` valid for this attribute? */
-      const lcTag = transformCaseFunc(currentNode.nodeName);
+      const lcTag = transformCaseFunc(
+        getNodeName ? getNodeName(currentNode) : currentNode.nodeName
+      );
       if (!_isValidAttribute(lcTag, lcName, value)) {
         _removeAttribute(name, currentNode);
         continue;
